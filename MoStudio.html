@@ -1646,6 +1646,9 @@
   .np-tab.on { background:var(--surface); border-color:var(--border); color:var(--ink); font-weight:600; margin-bottom:-1px; padding-bottom:8px; }
   .np-tab .x { border:none; background:none; color:var(--ink3); cursor:pointer; border-radius:4px; width:18px; height:18px; font-size:11px; flex-shrink:0; }
   .np-tab .x:hover { background:#fef2f2; color:var(--red); }
+  .np-tab.dragging { opacity:.4; }
+  .np-tab.drop-before { box-shadow:inset 3px 0 0 var(--accent); }
+  .np-tab.drop-after { box-shadow:inset -3px 0 0 var(--accent); }
   .np-newtab { border:none; background:none; font-size:18px; line-height:1; color:var(--ink3); width:30px; height:30px; cursor:pointer; border-radius:6px; margin-bottom:3px; flex-shrink:0; }
   .np-newtab:hover { background:var(--surface3); color:var(--ink); }
   .np-bar { padding:6px 10px; border-bottom:1px solid var(--border2); flex-shrink:0; }
@@ -3107,10 +3110,47 @@ function npFocusEnd() {
 function npRenderTabs() {
   const el = document.getElementById('np-tabs');
   if (!el) return;
-  el.innerHTML = npState.notes.map(n => `<div class="np-tab${n.id === npState.active ? ' on' : ''}" onclick="npSwitch(${n.id})" ondblclick="npRename(${n.id})" title="${rtEsc(n.title)} (double-click to rename)">
-      <span>${rtEsc(n.title || 'Untitled')}</span><button class="x" onclick="event.stopPropagation();npClose(${n.id})" title="Close note">✕</button></div>`).join('')
+  el.innerHTML = npState.notes.map(n => `<div class="np-tab${n.id === npState.active ? ' on' : ''}" data-id="${n.id}" draggable="true" onclick="npSwitch(${n.id})" ondblclick="npRename(${n.id})" ondragstart="npDragStart(event,${n.id})" ondragover="npDragOver(event)" ondragleave="npDragLeave(event)" ondrop="npDrop(event,${n.id})" ondragend="npDragEnd()" title="${rtEsc(n.title)} (drag to reorder, double-click to rename)">
+      <span>${rtEsc(n.title || 'Untitled')}</span><button class="x" draggable="false" onclick="event.stopPropagation();npClose(${n.id})" title="Close note">✕</button></div>`).join('')
     + '<button class="np-newtab" onclick="npNew()" title="New note">+</button>';
 }
+
+// Drag a tab to change the order of notes. Uses its own data type so a tab dropped
+// into the editor is ignored instead of pasting text. Order is saved as the notes list order.
+const NP_DRAG_TYPE = 'application/x-mstudio-note';
+let npDragId = null;
+function npDropSide(e, tab) { const r = tab.getBoundingClientRect(); return e.clientX < r.left + r.width / 2 ? 'before' : 'after'; }
+function npClearDropMarks() { document.querySelectorAll('.np-tab.drop-before, .np-tab.drop-after').forEach(t => t.classList.remove('drop-before', 'drop-after')); }
+function npDragStart(e, id) {
+  npDragId = id;
+  e.dataTransfer.effectAllowed = 'move';
+  e.dataTransfer.setData(NP_DRAG_TYPE, String(id));
+  e.currentTarget.classList.add('dragging');
+}
+function npDragOver(e) {
+  if (npDragId === null) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  const tab = e.currentTarget;
+  npClearDropMarks();
+  if (Number(tab.dataset.id) !== npDragId) tab.classList.add(npDropSide(e, tab) === 'before' ? 'drop-before' : 'drop-after');
+}
+function npDragLeave(e) { e.currentTarget.classList.remove('drop-before', 'drop-after'); }
+function npDrop(e, targetId) {
+  if (npDragId === null) return;
+  e.preventDefault();
+  const side = npDropSide(e, e.currentTarget);
+  const from = npState.notes.findIndex(n => n.id === npDragId);
+  if (from < 0 || npDragId === targetId) { npDragEnd(); return; }
+  flushNotepadSave();
+  const [moved] = npState.notes.splice(from, 1);
+  let to = npState.notes.findIndex(n => n.id === targetId);
+  if (side === 'after') to++;
+  npState.notes.splice(to, 0, moved);
+  npDragEnd();
+  npRenderTabs(); npPersist();
+}
+function npDragEnd() { npDragId = null; npClearDropMarks(); document.querySelectorAll('.np-tab.dragging').forEach(t => t.classList.remove('dragging')); }
 function npStatus() {
   const ed = npText(); if (!ed) return;
   const parts = []; const w = document.createTreeWalker(ed, NodeFilter.SHOW_TEXT); while (w.nextNode()) parts.push(w.currentNode.nodeValue);
@@ -3147,11 +3187,12 @@ function npRename(id) {
 }
 function npClose(id) {
   const n = npState.notes.find(x => x.id === id); if (!n) return;
-  if (n.text.trim() && !confirm(`Delete the note "${n.title}"? This cannot be undone.`)) return;
+  const hasContent = (n.text || '').trim() || (n.html || '').replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim();
+  if (hasContent && !confirm(`Delete the note "${n.title}"? This cannot be undone.`)) return;
   flushNotepadSave();
   const i = npState.notes.indexOf(n);
   npState.notes.splice(i, 1);
-  if (!npState.notes.length) npState.notes.push({ id: Date.now(), title: 'Untitled', text: '', named: false, updated: Date.now() });
+  if (!npState.notes.length) npState.notes.push({ id: Date.now(), title: 'Untitled', text: '', html: '', named: false, updated: Date.now() });
   if (npState.active === id) npState.active = npState.notes[Math.max(0, i - 1)].id;
   npRender(); npPersist();
 }
