@@ -2280,7 +2280,7 @@ async function driveFindOrCreateFile() {
   try {
     // Search for existing file
     const searchResp = await fetch(
-      "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name='" + DRIVE_FILE_NAME + "'&fields=files(id,name)",
+      "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&orderBy=modifiedTime%20desc&q=name='" + DRIVE_FILE_NAME + "'&fields=files(id,name,modifiedTime)",
       { headers: { Authorization: 'Bearer ' + calAccessToken } }
     );
     if (!searchResp.ok) return null;
@@ -2303,44 +2303,158 @@ async function driveFindOrCreateFile() {
   } catch(e) { console.error('Drive find/create error:', e); return null; }
 }
 
+// ---- Merge-based sync ----
+// Each device keeps the copy it last agreed with Drive ("base"). On every sync the Drive copy is
+// downloaded first and merged item by item with this device's data: items added on either device
+// are kept, an item deleted on one device is removed only if the other device has not changed it,
+// and only when the same item was changed on both devices does the more recent device win.
+// A device therefore never replaces the other device's work with its own copy.
+const SYNC_FIELDS = ['tasks_json','deadlines','minutes','quicknotes','email_to','email_cc','email_subject','email_body','notepad'];
+const SYNC_LS = { tasks_json:'mstudio_tasks', deadlines:'mstudio_deadlines', minutes:'mstudio_minutes', quicknotes:'mstudio_quicknotes',
+  email_to:'mstudio_email_to', email_cc:'mstudio_email_cc', email_subject:'mstudio_email_subject', email_body:'mstudio_email_body', notepad:'mstudio_notepad' };
+const SYNC_DEFAULT = { tasks_json:'{}', deadlines:'[]', minutes:'[]' };
+let driveSyncBusy = null, driveSyncAgain = false;
+
+function syncSame(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+function syncParse(s, d) { if (s == null || s === '') return d; try { const v = JSON.parse(s); return v == null ? d : v; } catch(e) { return d; } }
+function syncPick(b, l, r, localWins) {
+  if (syncSame(l, b)) return r;
+  if (syncSame(r, b)) return l;
+  if (l && r && typeof l.updated === 'number' && typeof r.updated === 'number' && l.updated !== r.updated) return l.updated > r.updated ? l : r;
+  return localWins ? l : r;
+}
+function syncMergeById(baseArr, localArr, remoteArr, localWins) {
+  const ids = a => (Array.isArray(a) ? a : []).filter(x => x && x.id != null).map(x => String(x.id));
+  const map = a => { const m = new Map(); (Array.isArray(a) ? a : []).forEach(x => { if (x && x.id != null) m.set(String(x.id), x); }); return m; };
+  const B = map(baseArr), L = map(localArr), R = map(remoteArr), keep = new Map();
+  for (const k of new Set([...L.keys(), ...R.keys()])) {
+    const b = B.get(k), l = L.get(k), r = R.get(k);
+    let v;
+    if (l && r) v = syncPick(b, l, r, localWins);
+    else if (l) v = (b && syncSame(l, b)) ? null : l;   // gone from Drive: deleted on the other device, unless changed here
+    else v = (b && syncSame(r, b)) ? null : r;          // gone here: deleted on this device, unless changed there
+    if (v) keep.set(k, v);
+  }
+  const lo = ids(localArr), ro = ids(remoteArr), bo = ids(baseArr);
+  const primary = syncSame(lo, bo) ? ro : syncSame(ro, bo) ? lo : (localWins ? lo : ro);
+  const out = [], used = new Set();
+  for (const k of [...primary, ...lo, ...ro]) if (keep.has(k) && !used.has(k)) { used.add(k); out.push(keep.get(k)); }
+  (Array.isArray(localArr) ? localArr : []).forEach(x => { if (x && x.id == null) out.push(x); });
+  return out;
+}
+function syncFlatTasks(t) {
+  const out = [];
+  TASK_COLS.forEach(c => ((t && t[c]) || []).forEach(x => { if (x) out.push(Object.assign({}, x, { __col: c })); }));
+  return out;
+}
+function syncMerge(base, local, remote) {
+  base = base || {};
+  const lm = local.modified || '', rm = remote.modified || '';
+  const localWins = lm >= rm;
+  const tasksMerged = syncMergeById(syncFlatTasks(syncParse(base.tasks_json, {})), syncFlatTasks(syncParse(local.tasks_json, {})), syncFlatTasks(syncParse(remote.tasks_json, {})), localWins);
+  const tasksOut = {}; TASK_COLS.forEach(c => tasksOut[c] = []);
+  tasksMerged.forEach(x => { const c = TASK_COLS.includes(x.__col) ? x.__col : 'todo'; const y = Object.assign({}, x); delete y.__col; tasksOut[c].push(y); });
+  const list = k => JSON.stringify(syncMergeById(syncParse(base[k], []), syncParse(local[k], []), syncParse(remote[k], []), localWins));
+  const bn = syncParse(base.notepad, {}), ln = syncParse(local.notepad, null), rn = syncParse(remote.notepad, null);
+  let notepad = '';
+  if (ln || rn) {
+    const notes = syncMergeById(bn.notes, ln && ln.notes, rn && rn.notes, localWins);
+    const active = ln && notes.some(n => String(n.id) === String(ln.active)) ? ln.active : (notes[0] ? notes[0].id : null);
+    notepad = JSON.stringify({ notes, active });
+  }
+  const str = k => { const b = base[k] ?? '', l = local[k] ?? '', r = remote[k] ?? ''; return l === b ? r : r === b ? l : (localWins ? l : r); };
+  return {
+    version: 2, saved: new Date().toISOString(), modified: lm > rm ? lm : rm,
+    tasks_json: JSON.stringify(tasksOut), deadlines: list('deadlines'), minutes: list('minutes'),
+    quicknotes: str('quicknotes'), email_to: str('email_to'), email_cc: str('email_cc'),
+    email_subject: str('email_subject'), email_body: str('email_body'), notepad
+  };
+}
+function driveLocalSnapshot() {
+  const d = { version: 2, modified: localStorage.getItem('mstudio_last_modified') || '' };
+  SYNC_FIELDS.forEach(k => d[k] = localStorage.getItem(SYNC_LS[k]) ?? (SYNC_DEFAULT[k] || ''));
+  return d;
+}
+function driveSameData(a, b) { return SYNC_FIELDS.every(k => (a[k] ?? '') === (b[k] ?? '')); }
+
+// Bring merged data into this device: storage, memory and screen (only the parts that changed)
+function driveApplyData(data, local) {
+  const changed = k => (data[k] ?? '') !== (local[k] ?? '');
+  if (data.modified) localStorage.setItem('mstudio_last_modified', data.modified);
+  if (changed('tasks_json')) { localStorage.setItem('mstudio_tasks', data.tasks_json); try { tasks = JSON.parse(data.tasks_json); } catch(e) {} renderAllTaskCols(); }
+  if (changed('deadlines')) { localStorage.setItem('mstudio_deadlines', data.deadlines); try { deadlines = JSON.parse(data.deadlines); } catch(e) {} renderDeadlines(); }
+  if (changed('minutes')) {
+    const before = (minutesDocs || []).find(x => x.id === currentMinutesId);
+    localStorage.setItem('mstudio_minutes', data.minutes);
+    try { minutesDocs = JSON.parse(data.minutes); } catch(e) {}
+    const after = minutesDocs.find(x => x.id === currentMinutesId);
+    if (!after) { currentMinutesId = minutesDocs.length ? minutesDocs[0].id : null; if (currentMinutesId) loadMinutesDoc(currentMinutesId); }
+    else if (!syncSame(before, after)) loadMinutesDoc(currentMinutesId);
+    renderMinutesList();
+  }
+  [['quicknotes','quick-notes'],['email_to','email-to'],['email_cc','email-cc'],['email_subject','email-subject'],['email_body','email-body']].forEach(([k, elId]) => {
+    if (!changed(k)) return;
+    localStorage.setItem(SYNC_LS[k], data[k] ?? '');
+    const el = document.getElementById(elId); if (el) el.value = data[k] ?? '';
+  });
+  if (changed('notepad') && data.notepad) { localStorage.setItem('mstudio_notepad', data.notepad); npLoad(); }
+  renderDashboard();
+  idbSaveAll();
+}
+
 async function driveSaveData(opts) {
   opts = opts || {};
   if (!calAccessToken) return;
-  if (!calTokenUsable()) { driveMarkExpired(); return; }
+  // Leaving the page: there is no time to download and merge first, and an unmerged upload could
+  // undo the other device's changes. This device's data is already saved locally and is merged at the next sync.
+  if (opts.exit) return;
+  if (driveSyncBusy) { driveSyncAgain = true; return driveSyncBusy; }
+  driveSyncBusy = driveSyncNow().finally(() => {
+    driveSyncBusy = null;
+    if (driveSyncAgain) { driveSyncAgain = false; driveSaveData(); }
+  });
+  return driveSyncBusy;
+}
+
+async function driveSyncNow() {
+  if (!calTokenUsable()) { driveMarkExpired(); return false; }
   const fileId = driveFileId || await driveFindOrCreateFile();
-  if (!fileId) return;
-
-  const data = {
-    version: 2,
-    saved: new Date().toISOString(),
-    modified: localStorage.getItem('mstudio_last_modified') || new Date().toISOString(),
-    tasks_json: localStorage.getItem('mstudio_tasks') || '{}',
-    deadlines: localStorage.getItem('mstudio_deadlines') || '[]',
-    minutes: localStorage.getItem('mstudio_minutes') || '[]',
-    quicknotes: localStorage.getItem('mstudio_quicknotes') || '',
-    email_to: localStorage.getItem('mstudio_email_to') || '',
-    email_cc: localStorage.getItem('mstudio_email_cc') || '',
-    email_subject: localStorage.getItem('mstudio_email_subject') || '',
-    email_body: localStorage.getItem('mstudio_email_body') || '',
-    notepad: localStorage.getItem('mstudio_notepad') || ''
-  };
-
+  if (!fileId) { driveRetryLater(); return false; }
   try {
-    const bodyStr = JSON.stringify(data);
-    const resp = await fetch('https://www.googleapis.com/upload/drive/v3/files/' + fileId + '?uploadType=media', {
-      method: 'PATCH',
-      headers: { Authorization: 'Bearer ' + calAccessToken, 'Content-Type': 'application/json' },
-      body: bodyStr,
-      keepalive: !!opts.exit && bodyStr.length < 60000   // only when the page is closing: Chrome caps these at 64 KB in flight
-    });
-    if (resp.status === 401) { driveMarkExpired(); return; }
-    if (!resp.ok) { driveRetryLater(); return; }
+    // 1. Download the current Drive copy
+    const get = await fetch('https://www.googleapis.com/drive/v3/files/' + fileId + '?alt=media', { headers: { Authorization: 'Bearer ' + calAccessToken } });
+    if (get.status === 401) { driveMarkExpired(); return false; }
+    if (!get.ok && get.status !== 404) { driveRetryLater(); return false; }
+    let remote = null;
+    if (get.ok) { const txt = await get.text(); if (txt.trim()) { try { remote = JSON.parse(txt); } catch(e) { remote = null; } } }
+    if (remote && !remote.version) remote = null;
+
+    // 2. Merge with this device's data (no waiting between reading and applying, so no typing is lost)
+    flushNotepadSave(); flushMinutesSave();
+    const local = driveLocalSnapshot();
+    const base = syncParse(localStorage.getItem('mstudio_sync_base'), null);
+    const merged = remote ? syncMerge(base, local, remote) : Object.assign({}, local, { saved: new Date().toISOString(), modified: local.modified || new Date().toISOString() });
+    if (!driveSameData(merged, local)) driveApplyData(merged, local);
+
+    // 3. Upload only if Drive is missing something
+    if (!remote || !driveSameData(merged, remote)) {
+      const put = await fetch('https://www.googleapis.com/upload/drive/v3/files/' + fileId + '?uploadType=media', {
+        method: 'PATCH',
+        headers: { Authorization: 'Bearer ' + calAccessToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify(merged)
+      });
+      if (put.status === 401) { driveMarkExpired(); return false; }
+      if (!put.ok) { driveRetryLater(); return false; }
+    }
+    const baseCopy = {}; SYNC_FIELDS.forEach(k => baseCopy[k] = merged[k]);
+    try { localStorage.setItem('mstudio_sync_base', JSON.stringify(baseCopy)); } catch(e) {}
     driveRetryCount = 0;
     updateDriveBadge('saved');
+    return true;
   } catch(e) {
-    if (opts.exit) return;
-    if (!navigator.onLine) { updateDriveBadge('offline'); return; }
+    if (!navigator.onLine) { updateDriveBadge('offline'); return false; }
     driveRetryLater();
+    return false;
   }
 }
 
@@ -2385,81 +2499,13 @@ setInterval(() => {
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && driveShouldReconnect()) driveReconnect(); });
 window.addEventListener('online', () => { if (calAccessToken) { driveRetryCount = 0; driveSaveData(); } });
 
+// On opening / after signing in: merge with Drive (never a one-way replace)
 async function driveLoadData() {
   if (!calAccessToken) return false;
-  const fileId = driveFileId || await driveFindOrCreateFile();
-  if (!fileId) return false;
-
-  try {
-    const resp = await fetch('https://www.googleapis.com/drive/v3/files/' + fileId + '?alt=media', {
-      headers: { Authorization: 'Bearer ' + calAccessToken }
-    });
-    if (!resp.ok) return false;
-    const data = await resp.json();
-    if (!data.version) return false;
-
-    // Never overwrite newer local work with an older Drive copy
-    const localStamp = localStorage.getItem('mstudio_last_modified');
-    const localHasData = (tasks.todo||[]).length + (tasks.inprogress||[]).length + (tasks.done||[]).length > 0
-      || (deadlines||[]).length > 0 || !!localStorage.getItem('mstudio_quicknotes');
-    const driveNewer = data.modified ? (!localStamp || data.modified > localStamp) : !localHasData;
-    if (!driveNewer) { updateDriveBadge('connected'); driveSaveData(); return true; }
-    if (data.modified) localStorage.setItem('mstudio_last_modified', data.modified);
-
-    // Restore all data
-    if (data.tasks_json) {
-      localStorage.setItem('mstudio_tasks', data.tasks_json);
-      try { tasks = JSON.parse(data.tasks_json); } catch(e) {}
-      renderAllTaskCols();
-    }
-    if (data.deadlines) {
-      localStorage.setItem('mstudio_deadlines', data.deadlines);
-      deadlines = JSON.parse(data.deadlines);
-      renderDeadlines();
-    }
-    if (data.minutes) {
-      localStorage.setItem('mstudio_minutes', data.minutes);
-      minutesDocs = JSON.parse(data.minutes);
-      renderMinutesList();
-      if (minutesDocs.length > 0 && !currentMinutesId) {
-        currentMinutesId = minutesDocs[0].id;
-        loadMinutesDoc(currentMinutesId);
-      }
-    }
-    if (data.quicknotes !== undefined) {
-      localStorage.setItem('mstudio_quicknotes', data.quicknotes);
-      const el = document.getElementById('quick-notes');
-      if (el) el.value = data.quicknotes;
-    }
-    if (data.email_to !== undefined) {
-      localStorage.setItem('mstudio_email_to', data.email_to);
-      const el = document.getElementById('email-to');
-      if (el) el.value = data.email_to;
-    }
-    if (data.email_cc !== undefined) {
-      localStorage.setItem('mstudio_email_cc', data.email_cc);
-      const el = document.getElementById('email-cc');
-      if (el) el.value = data.email_cc;
-    }
-    if (data.email_subject !== undefined) {
-      localStorage.setItem('mstudio_email_subject', data.email_subject);
-      const el = document.getElementById('email-subject');
-      if (el) el.value = data.email_subject;
-    }
-    if (data.email_body !== undefined) {
-      localStorage.setItem('mstudio_email_body', data.email_body);
-      const el = document.getElementById('email-body');
-      if (el) el.value = data.email_body;
-    }
-
-    if (data.notepad) { localStorage.setItem('mstudio_notepad', data.notepad); npLoad(); }
-    renderDashboard();
-    updateDriveBadge('connected');
-    return true;
-  } catch(e) { console.error('Drive load error:', e); return false; }
+  return driveSaveData();
 }
 
-// Debounced auto-save — saves 3 seconds after last change
+// Debounced auto-sync — merges with Drive shortly after the last change
 function scheduleDriveSync() {
   if (!calAccessToken) return;
   clearTimeout(driveSyncTimer);
