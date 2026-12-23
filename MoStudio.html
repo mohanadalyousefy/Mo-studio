@@ -1615,8 +1615,10 @@
   .rt-editor > :first-child { margin-top:0; }
   .rt-editor ul, .rt-editor ol { margin:0.15em 0; padding-left:1.6em; }
   .rt-editor li { margin:0.1em 0; }
+  .rt-editor ul { list-style-type:disc; } .rt-editor ul ul, .rt-editor ol ul { list-style-type:circle; } .rt-editor :is(ul,ol) :is(ul,ol) ul { list-style-type:square; }
+  .rt-editor ol ol, .rt-editor ul ol { list-style-type:lower-alpha; } .rt-editor :is(ul,ol) :is(ul,ol) ol { list-style-type:lower-roman; }
   .rt-editor li > p { margin:0; }
-  .rt-editor ul.rt-check { list-style:none; padding-left:0.1em; }
+  .rt-editor ul.rt-check, .rt-editor li ul.rt-check, .rt-editor li li ul.rt-check { list-style:none; padding-left:0.1em; }
   .rt-editor ul.rt-check > li { position:relative; padding-left:28px; }
   .rt-editor ul.rt-check > li::before { content:''; position:absolute; left:2px; top:0.32em; width:16px; height:16px; box-sizing:border-box; border:1.5px solid #9aa3b2; border-radius:4px; background:#fff; cursor:pointer; }
   .rt-editor ul.rt-check > li.done::before { border-color:var(--accent3); background:var(--accent3) url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M3.5 8.5l3 3 6-7' fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/></svg>") center/12px no-repeat; }
@@ -2822,8 +2824,96 @@ function rtIsolateItem(el, check) {
   if (node && el.contains(node)) { const r = document.createRange(); r.setStart(node, Math.min(off, node.nodeType === 3 ? node.length : node.childNodes.length)); r.collapse(true); s.removeAllRanges(); s.addRange(r); }
 }
 
+// ---- List levels ----
+// Moves the selected list items one level in (+1) or out (-1), together with their sub-items.
+// Done by hand because the browser's own indent command nests lists incorrectly and drops to-do boxes.
+const rtIsList = n => !!n && (n.nodeName === 'UL' || n.nodeName === 'OL');
+function rtSelectedItems(el) {
+  const s = rtSel(el); if (!s) return [];
+  if (s.isCollapsed) { const li = rtClosest('LI', el); return li ? [li] : []; }
+  const r = s.getRangeAt(0);
+  const hit = [...el.querySelectorAll('li')].filter(li => {
+    const own = document.createRange(), sub = [...li.children].find(rtIsList);   // the item's own line, without its sub-items
+    own.setStart(li, 0);
+    if (sub) own.setEndBefore(sub); else own.setEnd(li, li.childNodes.length);
+    return own.compareBoundaryPoints(Range.START_TO_END, r) > 0 && own.compareBoundaryPoints(Range.END_TO_START, r) < 0;
+  });
+  return hit.filter(li => !hit.some(o => o !== li && o.contains(li)));   // sub-items follow their parent
+}
+function rtSubList(li, like) {
+  const last = li.lastElementChild;
+  if (rtIsList(last)) return last;
+  const l = document.createElement(like.nodeName);
+  if (like.classList.contains('rt-check')) l.className = 'rt-check';
+  li.appendChild(l);
+  return l;
+}
+// Older notes can hold a list placed directly inside a list; put it under the item above it
+function rtTidyLists(root) {
+  let bad;
+  while ((bad = root.querySelector('ul > ul, ul > ol, ol > ul, ol > ol'))) {
+    const prev = bad.previousElementSibling;
+    if (prev && prev.nodeName === 'LI') { const t = rtSubList(prev, bad); t.append(...bad.childNodes); bad.remove(); }
+    else bad.replaceWith(...bad.childNodes);
+  }
+}
+function rtListState(el) { return [el, ...el.querySelectorAll('ul,ol,li')].map(n => [n, [...n.childNodes], n.className]); }
+function rtKeepSelection(fn) {
+  const s = window.getSelection(), a = s.anchorNode, ao = s.anchorOffset, f = s.focusNode, fo = s.focusOffset;
+  fn();
+  const max = n => n.nodeType === 3 ? n.length : n.childNodes.length;
+  if (a && f && a.isConnected && f.isConnected) s.setBaseAndExtent(a, Math.min(ao, max(a)), f, Math.min(fo, max(f)));
+}
+function rtLevel(el, dir) {
+  const items = rtSelectedItems(el);
+  if (!items.length) return false;
+  const before = rtListState(el), html = el.innerHTML;
+  let moved = false;
+  rtKeepSelection(() => {
+    rtTidyLists(el);
+    items.forEach(li => {
+      const list = li.parentNode;
+      if (!rtIsList(list)) return;
+      if (dir > 0) {
+        const prev = li.previousElementSibling;
+        if (!prev || prev.nodeName !== 'LI') return;   // the first item has nothing to sit under
+        rtSubList(prev, list).appendChild(li);
+      } else {
+        const parent = list.parentNode;
+        if (!parent || parent.nodeName !== 'LI') return;   // already at the first level
+        const after = [...list.children].slice([...list.children].indexOf(li) + 1);
+        if (after.length) rtSubList(li, list).append(...after);
+        let n = list.nextSibling;
+        while (n) { const next = n.nextSibling; li.appendChild(n); n = next; }
+        parent.after(li);
+        if (!list.children.length) list.remove();
+      }
+      if (!li.parentNode.classList.contains('rt-check')) li.classList.remove('done');
+      moved = true;
+    });
+  });
+  if (el.innerHTML === html) return moved;
+  el._rtLevelUndo = (el._rtLevelUndo || []).slice(-49);
+  el._rtLevelUndo.push({ before, after: el.innerHTML });
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  rtUpdateToolbar();
+  return moved;
+}
+// Ctrl+Z right after a level change puts the items back; otherwise the browser's own undo runs
+function rtUndoLevel(el) {
+  const u = el._rtLevelUndo && el._rtLevelUndo[el._rtLevelUndo.length - 1];
+  if (!u || u.after !== el.innerHTML || !u.before.every(([n]) => n === el || n.nodeName !== 'LI' || el.contains(n))) return false;
+  el._rtLevelUndo.pop();
+  rtKeepSelection(() => u.before.forEach(([n, kids, cls]) => { n.replaceChildren(...kids); if (n !== el && n.className !== cls) n.className = cls; }));
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  rtUpdateToolbar();
+  return true;
+}
+
 function rtApply(el, cmd) {
   el.focus();
+  if (cmd === 'indent' || cmd === 'outdent') { rtLevel(el, cmd === 'indent' ? 1 : -1); return; }
+  if (cmd === 'undo' && rtUndoLevel(el)) return;
   switch (cmd) {
     case 'bold': case 'italic': case 'underline': case 'strikeThrough': case 'undo': case 'redo':
       document.execCommand(cmd); break;
@@ -2915,7 +3005,19 @@ function rtOnKeydown(e) {
   if (mod && e.shiftKey && e.key.toLowerCase() === 'v') { el._rtPlainNext = true; return; }
   if (mod && !e.shiftKey && e.key.toLowerCase() === 'k') { e.preventDefault(); rtLink(el); return; }
   if (mod && e.shiftKey && e.key.toLowerCase() === 'x') { e.preventDefault(); rtApply(el, 'strikeThrough'); return; }
-  if (e.key === 'Tab' && rtClosest('LI', el)) { e.preventDefault(); document.execCommand(e.shiftKey ? 'outdent' : 'indent'); return; }
+  if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z' && rtUndoLevel(el)) { e.preventDefault(); return; }
+  if (rtClosest('LI', el)) {
+    if (e.key === 'Tab' && !mod && !e.altKey) {
+      e.preventDefault();
+      // Shift+Tab on a first-level item without sub-items turns it back into normal text
+      if (!rtLevel(el, e.shiftKey ? -1 : 1) && e.shiftKey && !rtClosest('LI', el).querySelector('ul,ol')) {
+        document.execCommand('outdent');
+        if (!rtClosest('LI', el) && !rtClosest('P', el)) document.execCommand('formatBlock', false, 'p');
+      }
+      return;
+    }
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) { e.preventDefault(); rtLevel(el, e.key === 'ArrowRight' ? 1 : -1); return; }
+  }
   if (e.key === ' ' && !mod && !e.altKey && rtMarkdown(el)) { e.preventDefault(); }
 }
 
@@ -2986,6 +3088,7 @@ const RT_BTNS = [
   ['bold','<b>B</b>','Bold (Ctrl+B)'], ['italic','<i>I</i>','Italic (Ctrl+I)'], ['underline','<u>U</u>','Underline (Ctrl+U)'], ['strikeThrough','<s>S</s>','Strikethrough (Ctrl+Shift+X)'], '|',
   ['h1','H1','Heading 1 (type # and a space)'], ['h2','H2','Heading 2 (type ## and a space)'], ['h3','H3','Heading 3 (type ### and a space)'], '|',
   ['ul','• List','Bulleted list (type - and a space)'], ['ol','1. List','Numbered list (type 1. and a space)'], ['check','☐ To-do','Checklist (type [] and a space)'],
+  ['outdent','⇤','Move bullet one level out (Ctrl+← or Shift+Tab)'], ['indent','⇥','Move bullet one level in (Ctrl+→ or Tab)'],
   ['quote','❝ Quote','Quote (type > and a space)'], ['hr','Divider','Horizontal line'], '|',
   ['link','🔗 Link','Insert or edit link (Ctrl+K)'], ['clear','Clear format','Remove formatting from the selection'], '|',
   ['undo','↶','Undo (Ctrl+Z)'], ['redo','↷','Redo (Ctrl+Y)']
@@ -3051,7 +3154,7 @@ function rtExportHtml(html) {
   const box = document.createElement('div');
   box.innerHTML = html;
   box.querySelectorAll('ul.rt-check > li').forEach(li => li.insertBefore(document.createTextNode(li.classList.contains('done') ? '☑ ' : '☐ '), li.firstChild));
-  box.querySelectorAll('ul.rt-check').forEach(u => u.setAttribute('style', 'list-style:none;padding-left:0;margin:0 0 4px'));
+  box.querySelectorAll('ul.rt-check').forEach(u => u.setAttribute('style', `list-style:none;padding-left:${u.parentNode.nodeName === 'LI' ? '20px' : '0'};margin:0 0 4px`));
   // Mail clients disagree on paragraph spacing: Outlook desktop honours margin:0 on <p>, but web mail
   // (Outlook on the web, TUM webmail) strips it and adds a blank line under every paragraph.
   // Plain <div> lines have no spacing anywhere, which is also what Outlook and Gmail produce themselves.
@@ -3078,6 +3181,7 @@ function rtPlainText(html) {
   // innerText drops list markers, so write them in for plain-text pastes
   tmp.querySelectorAll('ul > li').forEach(li => li.insertBefore(document.createTextNode(li.parentNode.classList.contains('rt-check') ? (li.classList.contains('done') ? '☑ ' : '☐ ') : '• '), li.firstChild));
   tmp.querySelectorAll('ol').forEach(ol => [...ol.children].forEach((li, i) => li.insertBefore(document.createTextNode((i + 1) + '. '), li.firstChild)));
+  tmp.querySelectorAll('li li').forEach(li => { let d = 0; for (let n = li.parentNode.closest('li'); n; n = n.parentNode.closest('li')) d++; li.insertBefore(document.createTextNode('    '.repeat(d)), li.firstChild); });
   tmp.querySelectorAll('ul, ol').forEach(l => { l.style.listStyle = 'none'; l.style.paddingLeft = '0'; });
   document.body.appendChild(tmp);
   const t = tmp.innerText;
